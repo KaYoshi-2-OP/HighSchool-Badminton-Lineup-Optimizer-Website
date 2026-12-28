@@ -7,22 +7,18 @@ import {
   type PlayerRecord,
   type PositionRating,
   type SeasonFormat,
-  defaultPositionElo,
-  eloWinProbability,
-  fitOpponentEloOffset,
-  homePlayerEloChange,
   isEventCode,
   normalizeGender,
   normalizeName,
   preseasonElo,
   makeSeasonFormat,
   schoolIdFromName,
-  smoothedHistoricalWins,
 } from "./domain";
 
-const POINT_SCALE = 8;
-const POSITION_SEASON_WINDOW = 10;
-const RATING_MODEL_VERSION = "active-format-full-match-time-calibrated-once-v6";
+import {
+  DEFAULT_RATING, REVISED_MODEL_VERSION, legacyRankPercentile, percentile,
+  preseasonRating, replayRevised, type HistoricalEvent, type RankEntry,
+} from "./revised-rating.ts";
 
 type CsvRow = Record<string, string | number | null | undefined>;
 
@@ -44,21 +40,6 @@ type DbPlayer = {
   first_season: number;
   last_season: number;
   active: number;
-};
-
-type DbPosition = {
-  position: string;
-  current_elo: number;
-  total_weight: number;
-  matches_used: number;
-};
-
-type DbCalibration = {
-  elo_offset: number;
-  actual_wins: number;
-  projected_wins: number;
-  event_count: number;
-  meet_count: number;
 };
 
 type DbSeasonFormat = {
@@ -84,6 +65,7 @@ type ResolvedPlayer = {
   name: string;
   gender: "Boys" | "Girls";
   rank: number;
+  rankKnown: boolean;
 };
 
 function jsonRows(rows: unknown[]): string {
@@ -429,6 +411,12 @@ export async function saveSeasonFormat(
     `SELECT COUNT(*) AS count FROM match_events
      WHERE account_id = ? AND home_school_id = ? AND season_year = ?`,
   ).bind(account.id, homeSchoolId, format.season).first<{ count: number }>();
+  if (Number(recorded?.count ?? 0) > 0) {
+    const current = await readSeasonFormat(account.id, homeSchoolId, format.season);
+    if (JSON.stringify(current.eventOrder) !== JSON.stringify(format.eventOrder)) {
+      throw new Error("A season format cannot be changed after results have been recorded.");
+    }
+  }
   const id = `${account.id}|${homeSchoolId}|${format.season}`;
   await db().prepare(
     `INSERT INTO season_formats
@@ -453,10 +441,7 @@ export async function saveSeasonFormat(
     format.girlsDoubles,
     format.mixedDoubles,
   ).run();
-  if (Number(recorded?.count ?? 0) > 0) {
-    await recomputeRatings(account.id);
-    ratingModelReady.add(account.id);
-  }
+  // Ratings are derived from stored results using the current season format on every read.
   return { format };
 }
 
@@ -524,20 +509,20 @@ async function lockHomeSchool(accountId: string, schoolId: string) {
     "SELECT id FROM schools WHERE account_id = ? AND name = 'North Valley High' LIMIT 1",
   ).bind(accountId).first<{ id: string }>();
   if (demoHome?.id && current === demoHome.id && schoolId !== current && demoSeed?.value === "1") {
+    const recorded = await db().prepare("SELECT COUNT(*) AS count FROM match_events WHERE account_id = ? AND home_school_id = ?")
+      .bind(accountId, demoHome.id).first<{count:number}>();
+    if (Number(recorded?.count ?? 0)>0) throw new Error("The demo workspace contains recorded results. Export or retain those records before changing the home school.");
+    // Delete only the empty seeded demo, never the newly imported school or another account's raw records.
     await db().batch([
-      db().prepare("DELETE FROM player_seasons WHERE account_id = ?").bind(accountId),
-      db().prepare("DELETE FROM season_formats WHERE account_id = ?").bind(accountId),
-      db().prepare("DELETE FROM player_aliases WHERE account_id = ?").bind(accountId),
-      db().prepare("DELETE FROM players WHERE account_id = ?").bind(accountId),
-      db().prepare("DELETE FROM match_events WHERE account_id = ?").bind(accountId),
-      db().prepare("DELETE FROM opponent_positions WHERE account_id = ?").bind(accountId),
-      db().prepare("DELETE FROM opponent_calibrations WHERE account_id = ?").bind(accountId),
-      db().prepare("DELETE FROM schools WHERE account_id = ?").bind(accountId),
+      db().prepare("DELETE FROM player_seasons WHERE account_id = ? AND school_id = ?").bind(accountId,demoHome.id),
+      db().prepare("DELETE FROM season_formats WHERE account_id = ? AND home_school_id = ?").bind(accountId,demoHome.id),
+      db().prepare("DELETE FROM player_aliases WHERE account_id = ? AND school_id = ?").bind(accountId,demoHome.id),
+      db().prepare("DELETE FROM players WHERE account_id = ? AND school_id = ?").bind(accountId,demoHome.id),
+      db().prepare("DELETE FROM opponent_positions WHERE account_id = ? AND home_school_id = ?").bind(accountId,demoHome.id),
+      db().prepare("DELETE FROM opponent_calibrations WHERE account_id = ? AND home_school_id = ?").bind(accountId,demoHome.id),
+      db().prepare("DELETE FROM schools WHERE account_id = ? AND id != ? AND name IN ('North Valley High', 'East Ridge High')").bind(accountId,schoolId),
       db().prepare("DELETE FROM model_metadata WHERE key IN (?, ?, ?)").bind(
-        metadataKey(accountId, "home_school_id"),
-        metadataKey(accountId, "demo_seeded"),
-        metadataKey(accountId, "rating_model_version"),
-      ),
+        metadataKey(accountId,"home_school_id"),metadataKey(accountId,"demo_seeded"),metadataKey(accountId,"rating_model_version")),
     ]);
     current = null;
   }
@@ -609,6 +594,7 @@ export async function ensureDemoData(account: AccountContext) {
     ).bind(jsonRows([
       { key: metadataKey(account.id, "home_school_id"), value: homeId },
       { key: metadataKey(account.id, "demo_seeded"), value: "1" },
+      { key: metadataKey(account.id, "revised_ladder_sizes"), value: JSON.stringify(Object.fromEntries(players.map(p=>[rankSizeKey(String(p.id), 2026),13]))) },
     ])),
     db().prepare(
       `INSERT OR IGNORE INTO season_formats
@@ -641,94 +627,119 @@ export async function ensureDemoData(account: AccountContext) {
   ]);
 }
 
+function rankSizeKey(id: string, season: number) { return JSON.stringify([id, season]); }
+
+function parseLadderSizes(value?: string): Record<string, number> {
+  if (!value) return {};
+  const parsed: unknown = JSON.parse(value);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("Invalid saved ladder-size metadata.");
+  return parsed as Record<string, number>;
+}
+
+async function loadRevisedReplay(accountId: string, homeSchoolId: string, additional: ParsedMatch[] = []) {
+  type EventRow = {
+    match_date: string; season_year: number; opponent_school_id: string; position: EventCode;
+    home_player_1_code: string; home_player_2_code: string | null; home_won: number;
+  };
+  const [playerResult, aliasResult, rankResult, eventResult, formatResult, sizeResult] = await db().batch([
+    db().prepare("SELECT * FROM players WHERE account_id = ? AND school_id = ? ORDER BY gender, rank, display_name").bind(accountId, homeSchoolId),
+    db().prepare("SELECT alias_code, player_id FROM player_aliases WHERE account_id = ? AND school_id = ?").bind(accountId, homeSchoolId),
+    db().prepare("SELECT player_id, school_id, season, rank, initialized_elo FROM player_seasons WHERE account_id = ? AND school_id = ?").bind(accountId, homeSchoolId),
+    db().prepare("SELECT match_date, season_year, opponent_school_id, position, home_player_1_code, home_player_2_code, home_won FROM match_events WHERE account_id = ? AND home_school_id = ?").bind(accountId, homeSchoolId),
+    db().prepare("SELECT season, boys_singles, girls_singles, boys_doubles, girls_doubles, mixed_doubles FROM season_formats WHERE account_id = ? AND home_school_id = ?").bind(accountId, homeSchoolId),
+    db().prepare("SELECT value FROM model_metadata WHERE key = ?").bind(metadataKey(accountId, "revised_ladder_sizes")),
+  ]);
+  const playerRows = (playerResult.results ?? []) as DbPlayer[];
+  const aliasRows = (aliasResult.results ?? []) as Array<{ alias_code: string; player_id: string }>;
+  const ranks = (rankResult.results ?? []) as DbPlayerSeason[];
+  const storedEvents = (eventResult.results ?? []) as EventRow[];
+  const formats = new Map(((formatResult.results ?? []) as DbSeasonFormat[]).map(r => [Number(r.season), mapSeasonFormat(r)]));
+  const sizes = parseLadderSizes((sizeResult.results?.[0] as { value: string } | undefined)?.value);
+  const byId = new Map(playerRows.map(p => [p.id, p]));
+  const byCode = new Map(playerRows.map(p => [p.player_code.toLowerCase(), p.id]));
+  for (const row of aliasRows) byCode.set(row.alias_code.toLowerCase(), row.player_id);
+  const latestSeason = Math.max(0, ...playerRows.map(p => Number(p.last_season)));
+  const roster: RankEntry[] = [];
+  const represented = new Set<string>();
+  // Old accounts sometimes have only a player row. That is usable only when its rank reflects a known single season.
+  for (const row of ranks) {
+    const p = byId.get(row.player_id);
+    if (!p || !Number.isInteger(Number(row.rank)) || Number(row.rank) < 1) continue;
+    const old = Number(row.initialized_elo), key = rankSizeKey(p.id, Number(row.season)), size = sizes[key];
+    const exact = Number.isInteger(size) && size >= Number(row.rank);
+    if (!exact && (!Number.isFinite(old) || old < 1000 || old > 2200)) continue;
+    roster.push({ id: p.id, season: Number(row.season), gender: normalizeGender(p.gender), rank: Number(row.rank),
+      percentile: exact ? percentile(Number(row.rank), size) : legacyRankPercentile(old), estimated: !exact });
+    represented.add(key);
+  }
+  for (const p of playerRows) {
+    const year = Number(p.last_season), old = Number(p.initial_elo), rank = Number(p.rank);
+    if (Number(p.first_season) === year && !represented.has(rankSizeKey(p.id, year))
+      && Number.isInteger(rank) && rank >= 1 && old >= 1000 && old <= 2200) {
+      const size=sizes[rankSizeKey(p.id,year)], exact=Number.isInteger(size)&&size>=rank;
+      roster.push({ id:p.id, season:year, gender:normalizeGender(p.gender), rank, percentile:exact?percentile(rank,size):legacyRankPercentile(old), estimated:!exact });
+    }
+  }
+  const historical: HistoricalEvent[] = [];
+  let invalidEvents = 0;
+  const addEvent = (date: string, opponent: string, position: EventCode, first: string | undefined, second: string | undefined, y: number) => {
+    const year = Number(date.slice(0, 4));
+    const format = formats.get(year) ?? makeSeasonFormat(year);
+    // Retain raw records; exclude unrecognized, obsolete, wrong-gender, wrong-size, or unresolved events from the replay.
+    if (!format.eventOrder.includes(position) || y !== 0 && y !== 1) { invalidEvents++; return; }
+    const pair = !position.startsWith("BS") && !position.startsWith("GS");
+    const firstGender = position.startsWith("GS") || position.startsWith("GD") ? "Girls" : "Boys";
+    const secondGender = position.startsWith("GD") || position.startsWith("XD") ? "Girls" : "Boys";
+    if (!first || !byId.has(first) || normalizeGender(byId.get(first)!.gender) !== firstGender ||
+        pair !== Boolean(second) || first === second || (second && (!byId.has(second) || normalizeGender(byId.get(second)!.gender) !== secondGender))) {
+      invalidEvents++; return;
+    }
+    historical.push({ date, opponent, position, players: second ? [first,second] : [first], outcome: y as 0 | 1 });
+  };
+  for (const row of storedEvents) {
+    addEvent(row.match_date,row.opponent_school_id,row.position,byCode.get(row.home_player_1_code.toLowerCase()),
+      row.home_player_2_code ? byCode.get(row.home_player_2_code.toLowerCase()) : undefined,Number(row.home_won));
+  }
+  for (const row of additional) addEvent(row.date,row.opponentSchoolId,row.position,row.player1Info.id,row.player2Info?.id,row.homeWon ? 1 : 0);
+  const state = replayRevised(roster, historical, latestSeason || undefined);
+  const futureEvents = historical.filter(e => Number(e.date.slice(0,4)) > latestSeason).length;
+  return { state, playerRows, roster, storedCount: storedEvents.length, invalidEvents, futureEvents };
+}
+
 export async function getDashboard(account: AccountContext, opponentSchoolId?: string) {
   await ensureDemoData(account);
-  await ensureCurrentRatingModel(account.id);
   const homeSchoolId = await readHomeSchoolId(account.id);
   const schoolRows = await db().prepare("SELECT id, name FROM schools WHERE account_id = ? ORDER BY name")
     .bind(account.id).all<{ id: string; name: string }>();
   const schools = schoolRows.results;
-  const selectedHome = schools.find((school) => school.id === homeSchoolId) ?? schools[0];
-  const selectedOpponent = schools.find((school) => school.id === opponentSchoolId && school.id !== selectedHome.id)
-    ?? schools.find((school) => school.id !== selectedHome.id)
-    ?? null;
+  const selectedHome = schools.find(s => s.id === homeSchoolId) ?? schools[0];
+  const selectedOpponent = schools.find(s => s.id === opponentSchoolId && s.id !== selectedHome.id)
+    ?? schools.find(s => s.id !== selectedHome.id) ?? null;
   const rosterSeason = await activeRosterSeason(account.id, selectedHome.id);
   const seasonFormat = await readSeasonFormat(account.id, selectedHome.id, rosterSeason);
   const seasonFormats = await listSeasonFormats(account.id, selectedHome.id, rosterSeason);
-
-  const playerRows = await db().prepare(
-    "SELECT * FROM players WHERE account_id = ? AND school_id = ? ORDER BY gender, rank, display_name",
-  ).bind(account.id, selectedHome.id).all<DbPlayer>();
-
-  let positions: PositionRating[] = [];
-  let historicalFit: {
-    actualWinsPerMeet: number;
-    projectedWinsPerMeet: number;
-    meetCount: number;
-    eloOffset: number;
-  } | null = null;
-  if (selectedOpponent) {
-    const positionRows = await db().prepare(
-      `SELECT position, current_elo, total_weight, matches_used
-       FROM opponent_positions
-       WHERE account_id = ? AND home_school_id = ? AND opponent_school_id = ?`,
-    ).bind(account.id, selectedHome.id, selectedOpponent.id).all<DbPosition>();
-    const calibration = await db().prepare(
-      `SELECT elo_offset, actual_wins, projected_wins, event_count, meet_count
-       FROM opponent_calibrations
-       WHERE account_id = ? AND home_school_id = ? AND opponent_school_id = ?`,
-    ).bind(account.id, selectedHome.id, selectedOpponent.id).first<DbCalibration>();
-    const offset = Number(calibration?.elo_offset ?? 0);
-    const byEvent = new Map(positionRows.results.map((row) => [row.position, row]));
-    positions = seasonFormat.eventOrder.map((position) => {
-      const row = byEvent.get(position);
-      return {
-        position,
-        currentElo: Number(row?.current_elo ?? defaultPositionElo(position)) + offset,
-        totalWeight: Number(row?.total_weight ?? 0),
-        matchesUsed: Number(row?.matches_used ?? 0),
-      };
-    });
-    if (calibration && Number(calibration.meet_count) > 0) {
-      const eventCount = Number(calibration.event_count);
-      historicalFit = {
-        actualWinsPerMeet: eventCount > 0
-          ? Number(calibration.actual_wins) / eventCount * seasonFormat.totalEvents
-          : 0,
-        projectedWinsPerMeet: eventCount > 0
-          ? Number(calibration.projected_wins) / eventCount * seasonFormat.totalEvents
-          : 0,
-        meetCount: Number(calibration.meet_count),
-        eloOffset: offset,
-      };
-    }
-  }
-
-  const yearRows = await db().prepare(
-    `SELECT season_year AS year, MAX(season_weight) AS weight
-     FROM match_events WHERE account_id = ? AND home_school_id = ? AND season_weight > 0
-     GROUP BY season_year ORDER BY season_year`,
-  ).bind(account.id, selectedHome.id).all<{ year: number; weight: number }>();
-  const matchCount = await db().prepare(
-    "SELECT COUNT(*) AS count FROM match_events WHERE account_id = ? AND home_school_id = ?",
-  ).bind(account.id, selectedHome.id).first<{ count: number }>();
-
-  const players = playerRows.results.map(mapPlayer);
+  const {state, playerRows, roster, storedCount, invalidEvents, futureEvents} = await loadRevisedReplay(account.id, selectedHome.id);
+  const opponent = selectedOpponent?.id ?? "";
+  const positions: PositionRating[] = seasonFormat.eventOrder.map(position => ({
+    position, currentElo:state.opponentRating(opponent,position), totalWeight:state.positionCount(opponent,position), matchesUsed:state.positionCount(opponent,position),
+  }));
+  const players = playerRows.map(row => {
+    const p = mapPlayer(row), rank = state.ranks.get(p.id);
+    const first = roster.find(r=>r.id===p.id && r.season===p.firstSeason);
+    return {...p, rank:rank?.rank??p.rank, initialElo:first?preseasonRating(first.percentile):DEFAULT_RATING,
+      currentElo:state.ratings.get(p.id)??DEFAULT_RATING, rankPercentile:rank?.percentile??null, rankEstimated:rank?.estimated??false};
+  });
+  const yearCounts = new Map<number,number>();
+  for(const p of state.predictions){const year=Number(p.event.date.slice(0,4));yearCounts.set(year,(yearCounts.get(year)??0)+1);}
   return {
-    schools,
-    selectedHome,
-    selectedOpponent,
-    homeLocked: true,
-    players,
-    positions,
-    rosterSeason,
-    seasonFormat,
-    seasonFormats,
-    yearWeights: yearRows.results.map((row) => ({ year: Number(row.year), weight: Number(row.weight) })),
-    matchCount: Number(matchCount?.count ?? 0),
-    returningPlayers: players.filter((player) => player.firstSeason < player.lastSeason).length,
-    historicalFit,
-    demo: selectedHome.name === "North Valley High",
+    schools, selectedHome, selectedOpponent, homeLocked:true, players, positions, rosterSeason, seasonFormat, seasonFormats,
+    yearWeights:[...yearCounts.entries()].map(([year,weight])=>({year,weight})),matchCount:storedCount,
+    returningPlayers:players.filter(p=>p.firstSeason<p.lastSeason).length,
+    historicalFit:state.history(opponent,seasonFormat.totalEvents), predictionContext:state.context(opponent,seasonFormat.eventOrder),
+    modelVersion:REVISED_MODEL_VERSION,
+    dataQuality:{missingRankEvents:state.skippedMissingRank+futureEvents,invalidEvents,
+      estimatedRankEvents:state.estimatedRankUses,estimatedCurrentRanks:players.filter(p=>p.active&&p.rankEstimated).length},
+    demo:selectedHome.name==="North Valley High",
   };
 }
 
@@ -786,12 +797,14 @@ export async function importRosters(account: AccountContext, rows: CsvRow[]) {
   let continued = 0;
   const schoolId = importedSchoolId;
   const schoolRows = prepared.filter((row) => row.schoolId === schoolId);
-  const [existingPlayersResult, existingAliasesResult] = await db().batch([
+  const [existingPlayersResult, existingAliasesResult, exactSizesResult] = await db().batch([
     db().prepare("SELECT * FROM players WHERE account_id = ? AND school_id = ?").bind(account.id, schoolId),
     db().prepare(
       "SELECT alias_code, player_id FROM player_aliases WHERE account_id = ? AND school_id = ?",
     ).bind(account.id, schoolId),
+    db().prepare("SELECT value FROM model_metadata WHERE key = ?").bind(metadataKey(account.id, "revised_ladder_sizes")),
   ]);
+  const sizes = parseLadderSizes((exactSizesResult.results?.[0] as { value: string } | undefined)?.value);
   const existingPlayers = (existingPlayersResult.results ?? []) as DbPlayer[];
   const existingAliases = (existingAliasesResult.results ?? []) as Array<{ alias_code: string; player_id: string }>;
   const playersById = new Map(existingPlayers.map((player) => [player.id, { ...player }]));
@@ -832,6 +845,10 @@ export async function importRosters(account: AccountContext, rows: CsvRow[]) {
     const aliasCode = row.code.toLowerCase();
     let player = aliasesByCode.get(aliasCode);
     const size = row.ladderSize ?? groupSizes.get(`${row.season}:${row.gender}`) ?? 1;
+    if (!Number.isInteger(size) || size < row.rank) {
+      throw new Error(`A ladder_size is required for rank ${row.rank} in the ${row.season} ${row.gender} roster.`);
+    }
+    // Keep the original initializer for compatibility with previously stored player_seasons.
     const initializedElo = preseasonElo(row.rank, size);
     if (player) {
       continued += 1;
@@ -840,7 +857,7 @@ export async function importRosters(account: AccountContext, rows: CsvRow[]) {
       player.display_name = row.name;
       player.normalized_name = normalizeName(row.name);
       player.gender = row.gender;
-      player.rank = row.rank;
+      if (appliesToCurrentElo) player.rank = row.rank;
       if (isEarlierSeason) player.initial_elo = initializedElo;
       if (appliesToCurrentElo && Number(player.current_elo) < initializedElo) {
         player.current_elo = initializedElo;
@@ -870,6 +887,7 @@ export async function importRosters(account: AccountContext, rows: CsvRow[]) {
       playersById.set(playerId, player);
       aliasesByCode.set(aliasCode, player);
     }
+    sizes[rankSizeKey(player.id, row.season)] = size;
     touchedPlayers.set(player.id, player);
     aliasWrites.set(aliasCode, {
       id: `${schoolId}:${aliasCode}`,
@@ -945,6 +963,9 @@ export async function importRosters(account: AccountContext, rows: CsvRow[]) {
        ON CONFLICT(player_id, season) DO UPDATE SET
         rank = excluded.rank, initialized_elo = excluded.initialized_elo`,
     ).bind(account.id, jsonRows([...seasonWrites.values()])),
+    db().prepare(`INSERT INTO model_metadata (key, value) VALUES (?, ?)
+      ON CONFLICT(key) DO UPDATE SET value = excluded.value`)
+      .bind(metadataKey(account.id, "revised_ladder_sizes"), JSON.stringify(sizes)),
   );
   await db().batch(writes);
 
@@ -1146,6 +1167,7 @@ async function parseMatchRows(account: AccountContext, rows: CsvRow[], createOpp
         name: firstPlayer.display_name,
         gender: normalizeGender(firstPlayer.gender),
         rank: rankByPlayerSeason.get(`${firstPlayer.id}:${year}`) ?? Number(firstPlayer.rank),
+        rankKnown: rankByPlayerSeason.has(`${firstPlayer.id}:${year}`) || (Number(firstPlayer.first_season)===year && Number(firstPlayer.last_season)===year),
       },
       player2Info: secondPlayer ? {
         id: secondPlayer.id,
@@ -1153,6 +1175,7 @@ async function parseMatchRows(account: AccountContext, rows: CsvRow[], createOpp
         name: secondPlayer.display_name,
         gender: normalizeGender(secondPlayer.gender),
         rank: rankByPlayerSeason.get(`${secondPlayer.id}:${year}`) ?? Number(secondPlayer.rank),
+        rankKnown: rankByPlayerSeason.has(`${secondPlayer.id}:${year}`) || (Number(secondPlayer.first_season)===year && Number(secondPlayer.last_season)===year),
       } : null,
       seasonFormat,
     });
@@ -1186,6 +1209,7 @@ async function validateCompleteMeet(account: AccountContext, parsed: ParsedMatch
   for (const match of parsed) {
     const firstPlayer = match.player1Info;
     const secondPlayer = match.player2Info;
+    if (!firstPlayer.rankKnown || (secondPlayer && !secondPlayer.rankKnown)) throw new Error("Import the season-specific ranks before entering a complete meet.");
     const pairEvent = match.position.startsWith("BD") || match.position.startsWith("GD") || match.position.startsWith("XD");
     if (!pairEvent && secondPlayer) throw new Error(`${match.position} is a singles event and must have only one player.`);
     const expectedFirstGender = match.position.startsWith("GS") || match.position.startsWith("GD") ? "Girls" : "Boys";
@@ -1223,42 +1247,17 @@ async function validateCompleteMeet(account: AccountContext, parsed: ParsedMatch
   }
 }
 
-async function ratingSnapshot(account: AccountContext, parsed: ParsedMatch[]): Promise<RatingSnapshot> {
+async function ratingSnapshot(account: AccountContext, parsed: ParsedMatch[], hypothetical = false): Promise<RatingSnapshot> {
   const first = parsed[0];
-  const seasonFormat = first.seasonFormat;
-  const uniqueCodes = [...new Set(parsed.flatMap((match) => [match.player1, match.player2].filter(Boolean) as string[]))];
-  const playerMap = new Map<string, { code: string; name: string; elo: number }>();
-  const playerRows = await db().prepare(
-    "SELECT * FROM players WHERE account_id = ? AND school_id = ?",
-  ).bind(account.id, first.homeSchoolId).all<DbPlayer>();
-  const byCode = new Map(playerRows.results.map((player) => [player.player_code.toLowerCase(), player]));
-  for (const code of uniqueCodes) {
-    const player = byCode.get(code.toLowerCase());
-    if (!player) throw new Error(`Could not find player ${code}.`);
-    playerMap.set(player.player_code.toLowerCase(), {
-      code: player.player_code,
-      name: player.display_name,
-      elo: Number(player.current_elo),
-    });
+  const {state,playerRows} = await loadRevisedReplay(account.id, first.homeSchoolId, hypothetical ? parsed : []);
+  const byId = new Map(playerRows.map(p=>[p.id,p]));
+  const players = new Map<string,{code:string;name:string;elo:number}>();
+  for(const event of parsed)for(const info of [event.player1Info,event.player2Info]){
+    if(!info)continue;const p=byId.get(info.id);
+    if(!p)throw new Error(`Could not find player ${info.code}.`);
+    players.set(p.player_code.toLowerCase(),{code:p.player_code,name:p.display_name,elo:state.ratings.get(p.id)??DEFAULT_RATING});
   }
-
-  const rows = await db().prepare(
-     `SELECT position, current_elo FROM opponent_positions
-     WHERE account_id = ? AND home_school_id = ? AND opponent_school_id = ?`,
-  ).bind(account.id, first.homeSchoolId, first.opponentSchoolId).all<{ position: EventCode; current_elo: number }>();
-  const calibration = await db().prepare(
-     `SELECT elo_offset FROM opponent_calibrations
-     WHERE account_id = ? AND home_school_id = ? AND opponent_school_id = ?`,
-  ).bind(account.id, first.homeSchoolId, first.opponentSchoolId).first<{ elo_offset: number }>();
-  const offset = Number(calibration?.elo_offset ?? 0);
-  const raw = new Map(rows.results.map((row) => [row.position, Number(row.current_elo)]));
-  return {
-    players: playerMap,
-    positions: new Map(seasonFormat.eventOrder.map((position) => [
-      position,
-      (raw.get(position) ?? defaultPositionElo(position)) + offset,
-    ])),
-  };
+  return {players,positions:new Map(first.seasonFormat.eventOrder.map(position=>[position,state.opponentRating(first.opponentSchoolId,position)]))};
 }
 
 async function receiptFromSnapshots(
@@ -1294,8 +1293,8 @@ async function receiptFromSnapshots(
       };
     }),
     positionChanges: seasonFormat.eventOrder.map((position) => {
-      const oldElo = before.positions.get(position) ?? defaultPositionElo(position);
-      const newElo = after.positions.get(position) ?? defaultPositionElo(position);
+      const oldElo = before.positions.get(position) ?? DEFAULT_RATING;
+      const newElo = after.positions.get(position) ?? DEFAULT_RATING;
       return { position, oldElo, change: newElo - oldElo, newElo };
     }),
   };
@@ -1303,57 +1302,12 @@ async function receiptFromSnapshots(
 
 async function estimatedMeetReceipt(account: AccountContext, parsed: ParsedMatch[]) {
   const before = await ratingSnapshot(account, parsed);
-  const after: RatingSnapshot = {
-    players: new Map([...before.players].map(([code, player]) => [code, { ...player }])),
-    positions: new Map(before.positions),
-  };
-  const first = parsed[0];
-  const yearRows = await db().prepare(
-    "SELECT DISTINCT season_year AS year FROM match_events WHERE account_id = ? AND home_school_id = ? ORDER BY season_year",
-  ).bind(account.id, first.homeSchoolId).all<{ year: number }>();
-  const activeYears = [...new Set([...yearRows.results.map((row) => Number(row.year)), first.year])]
-    .sort((a, b) => a - b).slice(-POSITION_SEASON_WINDOW);
-  const yearWeight = Math.max(1, activeYears.indexOf(first.year) + 1);
-  const positionRows = await db().prepare(
-     `SELECT position, current_elo, total_weight FROM opponent_positions
-     WHERE account_id = ? AND home_school_id = ? AND opponent_school_id = ?`,
-  ).bind(account.id, first.homeSchoolId, first.opponentSchoolId).all<{ position: EventCode; current_elo: number; total_weight: number }>();
-  const calibration = await db().prepare(
-     `SELECT elo_offset FROM opponent_calibrations
-     WHERE account_id = ? AND home_school_id = ? AND opponent_school_id = ?`,
-  ).bind(account.id, first.homeSchoolId, first.opponentSchoolId).first<{ elo_offset: number }>();
-  const offset = Number(calibration?.elo_offset ?? 0);
-  const positionState = new Map(positionRows.results.map((row) => [row.position, {
-    elo: Number(row.current_elo),
-    weight: Number(row.total_weight),
-  }]));
-
-  for (const match of parsed) {
-    const player1 = after.players.get(match.player1.toLowerCase());
-    const player2 = match.player2 ? after.players.get(match.player2.toLowerCase()) : null;
-    if (!player1 || (match.player2 && !player2)) throw new Error(`Could not calculate ${match.position}.`);
-    const homeElo = player1.elo + (player2?.elo ?? 0);
-    const prior = positionState.get(match.position);
-    const observation = homeElo - POINT_SCALE * match.pointDifferential;
-    const rawOpponentElo = prior?.elo ?? observation;
-    const expected = eloWinProbability(homeElo, rawOpponentElo);
-    const eventChange = homePlayerEloChange(match.pointDifferential, match.homeWon ? 1 : 0, expected);
-    const playerChange = eventChange / (player2 ? 2 : 1);
-    player1.elo += playerChange;
-    if (player2) player2.elo += playerChange;
-    const priorWeight = prior?.weight ?? 0;
-    const newWeight = priorWeight + yearWeight;
-    const nextRaw = priorWeight > 0
-      ? (rawOpponentElo * priorWeight + observation * yearWeight) / newWeight
-      : observation;
-    after.positions.set(match.position, nextRaw + offset);
-  }
+  const after = await ratingSnapshot(account, parsed, true);
   return receiptFromSnapshots(account, parsed, before, after, false);
 }
 
 export async function previewMeet(account: AccountContext, rows: CsvRow[]) {
   await ensureSchema();
-  await ensureCurrentRatingModel(account.id);
   const parsed = await parseMatchRows(account, rows, false, true);
   await validateCompleteMeet(account, parsed);
   return estimatedMeetReceipt(account, parsed);
@@ -1361,7 +1315,6 @@ export async function previewMeet(account: AccountContext, rows: CsvRow[]) {
 
 export async function confirmMeet(account: AccountContext, rows: CsvRow[]) {
   await ensureSchema();
-  await ensureCurrentRatingModel(account.id);
   const parsed = await parseMatchRows(account, rows, false, true);
   await validateCompleteMeet(account, parsed);
   const before = await ratingSnapshot(account, parsed);
@@ -1408,300 +1361,6 @@ async function insertParsedMatches(account: AccountContext, parsed: ParsedMatch[
   const inserted = Number(result.meta.changes ?? 0);
   const duplicates = parsed.length - inserted;
 
-  await recomputeRatings(account.id);
-  return { inserted, duplicates, yearsReweighted: true };
+  return { inserted, duplicates, yearsReweighted: false };
 }
 
-async function recomputeRatings(accountId: string) {
-  type EventRow = {
-    id: string;
-    match_date: string;
-    season_year: number;
-    season_weight: number;
-    home_school_id: string;
-    opponent_school_id: string;
-    position: EventCode;
-    home_player_1_code: string;
-    home_player_2_code: string | null;
-    point_differential: number;
-    home_won: number;
-  };
-  const [eventResult, playerResult, aliasResult, playerSeasonResult, formatResult] = await db().batch([
-    db().prepare(
-      `SELECT * FROM match_events WHERE account_id = ?
-       ORDER BY match_date, home_school_id, opponent_school_id, position`,
-    ).bind(accountId),
-    db().prepare("SELECT * FROM players WHERE account_id = ?").bind(accountId),
-    db().prepare("SELECT school_id, alias_code, player_id FROM player_aliases WHERE account_id = ?").bind(accountId),
-    db().prepare(
-      `SELECT player_id, school_id, season, rank, initialized_elo
-       FROM player_seasons WHERE account_id = ? ORDER BY school_id, season, player_id`,
-    ).bind(accountId),
-    db().prepare(
-      `SELECT season, home_school_id, boys_singles, girls_singles, boys_doubles,
-       girls_doubles, mixed_doubles
-       FROM season_formats WHERE account_id = ?`,
-    ).bind(accountId),
-  ]);
-  const events = (eventResult.results ?? []) as EventRow[];
-  const players = (playerResult.results ?? []) as DbPlayer[];
-  const aliases = (aliasResult.results ?? []) as Array<{ school_id: string; alias_code: string; player_id: string }>;
-  const playerSeasons = (playerSeasonResult.results ?? []) as DbPlayerSeason[];
-  const savedFormats = (formatResult.results ?? []) as Array<DbSeasonFormat & { home_school_id: string }>;
-
-  const savedFormatBySchoolSeason = new Map(
-    savedFormats.map((row) => [`${row.home_school_id}|${Number(row.season)}`, mapSeasonFormat(row)]),
-  );
-  const defaultFormats = new Map<number, SeasonFormat>();
-  const formatForEvent = (event: EventRow) => {
-    const saved = savedFormatBySchoolSeason.get(`${event.home_school_id}|${Number(event.season_year)}`);
-    if (saved) return saved;
-    const season = Number(event.season_year);
-    const existing = defaultFormats.get(season);
-    if (existing) return existing;
-    const fallback = makeSeasonFormat(season, DEFAULT_EVENT_COUNTS, false);
-    defaultFormats.set(season, fallback);
-    return fallback;
-  };
-  const isActiveEvent = (event: EventRow) => formatForEvent(event).eventOrder.includes(event.position);
-
-  const playerStates = new Map(players.map((player) => [player.id, {
-    ...player,
-    current_elo: Number(player.initial_elo),
-  }]));
-  const playerByAlias = new Map<string, DbPlayer>();
-  for (const player of playerStates.values()) {
-    playerByAlias.set(`${player.school_id}|${player.player_code.toLowerCase()}`, player);
-  }
-  for (const alias of aliases) {
-    const player = playerStates.get(alias.player_id);
-    if (player) playerByAlias.set(`${alias.school_id}|${alias.alias_code.toLowerCase()}`, player);
-  }
-
-  const floorsBySchool = new Map<string, DbPlayerSeason[]>();
-  for (const row of playerSeasons) {
-    const rows = floorsBySchool.get(row.school_id) ?? [];
-    rows.push(row);
-    floorsBySchool.set(row.school_id, rows);
-  }
-  const appliedFloors = new Set<string>();
-  const applyFloorsThrough = (schoolId: string, season: number) => {
-    for (const row of floorsBySchool.get(schoolId) ?? []) {
-      const key = `${row.player_id}:${row.season}`;
-      if (Number(row.season) > season || appliedFloors.has(key)) continue;
-      const player = playerStates.get(row.player_id);
-      if (player && Number(player.current_elo) < Number(row.initialized_elo)) {
-        player.current_elo = Number(row.initialized_elo);
-      }
-      appliedFloors.add(key);
-    }
-  };
-
-  const yearsBySchool = new Map<string, number[]>();
-  for (const event of events) {
-    if (!isActiveEvent(event)) continue;
-    const years = yearsBySchool.get(event.home_school_id) ?? [];
-    if (!years.includes(Number(event.season_year))) years.push(Number(event.season_year));
-    yearsBySchool.set(event.home_school_id, years);
-  }
-  for (const [schoolId, years] of yearsBySchool) {
-    years.sort((a, b) => a - b);
-    yearsBySchool.set(schoolId, years.slice(-POSITION_SEASON_WINDOW));
-  }
-
-  const positionStates = new Map<string, {
-    id: string;
-    homeSchoolId: string;
-    opponentSchoolId: string;
-    position: EventCode;
-    elo: number;
-    weight: number;
-    matches: number;
-  }>();
-  const eventWeights: Array<{ id: string; weight: number }> = [];
-  const historyGroups = new Map<string, {
-    homeSchoolId: string;
-    opponentSchoolId: string;
-    actualWins: number;
-    eventCount: number;
-    dates: Set<string>;
-    samples: Array<{ homeElo: number; opponentElo: number }>;
-  }>();
-
-  for (const event of events) {
-    if (!isActiveEvent(event)) {
-      event.season_weight = 0;
-      eventWeights.push({ id: event.id, weight: 0 });
-      continue;
-    }
-    applyFloorsThrough(event.home_school_id, Number(event.season_year));
-    const activeYears = yearsBySchool.get(event.home_school_id) ?? [];
-    const activeYearIndex = activeYears.indexOf(Number(event.season_year));
-    const yearWeight = activeYearIndex >= 0 ? activeYearIndex + 1 : 0;
-    event.season_weight = yearWeight;
-    eventWeights.push({ id: event.id, weight: yearWeight });
-    if (yearWeight <= 0) continue;
-    const player1 = playerByAlias.get(`${event.home_school_id}|${event.home_player_1_code.toLowerCase()}`);
-    const player2 = event.home_player_2_code
-      ? playerByAlias.get(`${event.home_school_id}|${event.home_player_2_code.toLowerCase()}`) ?? null
-      : null;
-    if (!player1 || (event.home_player_2_code && !player2)) continue;
-
-    const homeElo = Number(player1.current_elo) + Number(player2?.current_elo ?? 0);
-    const positionId = `${event.home_school_id}|${event.opponent_school_id}|${event.position}`;
-    const old = positionStates.get(positionId);
-    const observation = homeElo - POINT_SCALE * Number(event.point_differential);
-    const oldWeight = Number(old?.weight ?? 0);
-    const newWeight = oldWeight + yearWeight;
-    const priorOpponentElo = oldWeight > 0
-      ? Number(old?.elo)
-      : defaultPositionElo(event.position);
-    const newOpponentElo = oldWeight > 0
-      ? (Number(old?.elo) * oldWeight + observation * yearWeight) / newWeight
-      : observation;
-    const expected = eloWinProbability(homeElo, priorOpponentElo);
-
-    const historyKey = `${event.home_school_id}|${event.opponent_school_id}`;
-    const history = historyGroups.get(historyKey) ?? {
-      homeSchoolId: event.home_school_id,
-      opponentSchoolId: event.opponent_school_id,
-      actualWins: 0,
-      eventCount: 0,
-      dates: new Set<string>(),
-      samples: [],
-    };
-    history.actualWins += Number(event.home_won);
-    history.eventCount += 1;
-    history.dates.add(event.match_date);
-    // Freeze both sides of the matchup before this event so later rating
-    // changes cannot rewrite an earlier calibration sample.
-    history.samples.push({ homeElo, opponentElo: priorOpponentElo });
-    historyGroups.set(historyKey, history);
-
-    const margin = Math.abs(Number(event.point_differential));
-    const eventChange = homePlayerEloChange(
-      margin,
-      event.home_won ? 1 : 0,
-      expected,
-    );
-    const playerChange = eventChange / (player2 ? 2 : 1);
-
-    player1.current_elo = Number(player1.current_elo) + playerChange;
-    if (player2) player2.current_elo = Number(player2.current_elo) + playerChange;
-    positionStates.set(positionId, {
-      id: positionId,
-      homeSchoolId: event.home_school_id,
-      opponentSchoolId: event.opponent_school_id,
-      position: event.position,
-      elo: newOpponentElo,
-      weight: newWeight,
-      matches: Number(old?.matches ?? 0) + 1,
-    });
-  }
-
-  for (const [schoolId, rows] of floorsBySchool) {
-    const latestSeason = Math.max(...rows.map((row) => Number(row.season)));
-    applyFloorsThrough(schoolId, latestSeason);
-  }
-
-  const calibrations: Array<{
-    id: string;
-    homeSchoolId: string;
-    opponentSchoolId: string;
-    offset: number;
-    actualWins: number;
-    projectedWins: number;
-    eventCount: number;
-    meetCount: number;
-  }> = [];
-  for (const [id, group] of historyGroups) {
-    const samples = group.samples;
-    const targetWins = smoothedHistoricalWins(group.actualWins, samples.length);
-    const offset = fitOpponentEloOffset(samples, targetWins);
-    const projectedWins = samples.reduce(
-      (total, sample) => total + eloWinProbability(sample.homeElo, sample.opponentElo + offset),
-      0,
-    );
-    calibrations.push({
-      id,
-      homeSchoolId: group.homeSchoolId,
-      opponentSchoolId: group.opponentSchoolId,
-      offset,
-      actualWins: group.actualWins,
-      projectedWins,
-      eventCount: group.eventCount,
-      meetCount: group.dates.size,
-    });
-  }
-
-  const playerUpdates = [...playerStates.values()].map((player) => ({
-    id: player.id,
-    elo: Number(player.current_elo),
-  }));
-  const positionWrites = [...positionStates.values()];
-  await db().batch([
-    db().prepare(
-      `WITH incoming AS (
-         SELECT json_extract(value, '$.id') AS id, json_extract(value, '$.elo') AS elo
-         FROM json_each(?)
-       )
-       UPDATE players SET current_elo = (SELECT elo FROM incoming WHERE incoming.id = players.id)
-       WHERE account_id = ? AND id IN (SELECT id FROM incoming)`,
-    ).bind(jsonRows(playerUpdates), accountId),
-    db().prepare(
-      `WITH incoming AS (
-         SELECT json_extract(value, '$.id') AS id, json_extract(value, '$.weight') AS weight
-         FROM json_each(?)
-       )
-       UPDATE match_events SET season_weight = (SELECT weight FROM incoming WHERE incoming.id = match_events.id)
-       WHERE account_id = ? AND id IN (SELECT id FROM incoming)`,
-    ).bind(jsonRows(eventWeights), accountId),
-    db().prepare("DELETE FROM opponent_positions WHERE account_id = ?").bind(accountId),
-    db().prepare(
-      `INSERT INTO opponent_positions
-       (id, account_id, home_school_id, opponent_school_id, position, current_elo, total_weight, matches_used)
-       SELECT json_extract(value, '$.id'), ?, json_extract(value, '$.homeSchoolId'),
-        json_extract(value, '$.opponentSchoolId'), json_extract(value, '$.position'),
-        json_extract(value, '$.elo'), json_extract(value, '$.weight'),
-        json_extract(value, '$.matches') FROM json_each(?)`,
-    ).bind(accountId, jsonRows(positionWrites)),
-    db().prepare("DELETE FROM opponent_calibrations WHERE account_id = ?").bind(accountId),
-    db().prepare(
-      `INSERT INTO opponent_calibrations
-       (id, account_id, home_school_id, opponent_school_id, elo_offset, actual_wins,
-        projected_wins, event_count, meet_count)
-       SELECT json_extract(value, '$.id'), ?, json_extract(value, '$.homeSchoolId'),
-        json_extract(value, '$.opponentSchoolId'), json_extract(value, '$.offset'),
-        json_extract(value, '$.actualWins'), json_extract(value, '$.projectedWins'),
-        json_extract(value, '$.eventCount'), json_extract(value, '$.meetCount') FROM json_each(?)`,
-    ).bind(accountId, jsonRows(calibrations)),
-    db().prepare(
-      `INSERT INTO model_metadata (key, value) VALUES (?, ?)
-       ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
-    ).bind(metadataKey(accountId, "rating_model_version"), RATING_MODEL_VERSION),
-  ]);
-}
-
-const ratingModelReady = new Set<string>();
-
-async function ensureCurrentRatingModel(accountId: string) {
-  if (ratingModelReady.has(accountId)) return;
-  const stored = await db().prepare(
-    "SELECT value FROM model_metadata WHERE key = ?",
-  ).bind(metadataKey(accountId, "rating_model_version")).first<{ value: string }>();
-
-  if (stored?.value !== RATING_MODEL_VERSION) {
-    const matchCount = await db().prepare(
-      "SELECT COUNT(*) AS count FROM match_events WHERE account_id = ?",
-    ).bind(accountId).first<{ count: number }>();
-    if (Number(matchCount?.count ?? 0) > 0) {
-      await recomputeRatings(accountId);
-    } else {
-      await db().prepare(
-        `INSERT INTO model_metadata (key, value) VALUES (?, ?)
-         ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
-      ).bind(metadataKey(accountId, "rating_model_version"), RATING_MODEL_VERSION).run();
-    }
-  }
-  ratingModelReady.add(accountId);
-}

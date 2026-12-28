@@ -11,13 +11,14 @@
     "build": "bash scripts/build-verified.sh",
     "start": "WRANGLER_LOG_PATH=.wrangler/wrangler.log vinext start",
     "deploy": "npm run build && wrangler deploy --config wrangler.jsonc",
-    "test": "npm run build && node --test tests/rendered-html.test.mjs tests/audit-results.test.mjs && node --import tsx --test tests/rating-model.test.ts",
+    "test": "npm run build && node --test tests/rendered-html.test.mjs tests/audit-results.test.mjs && node --import tsx --test tests/rating-model.test.ts && node --experimental-strip-types --test tests/revised-model.test.ts tests/revised-server.test.mjs",
     "typecheck": "tsc --noEmit --incremental false",
     "evaluate": "node --import tsx scripts/evaluate.ts",
     "evaluate:verify": "VERIFY_AUDIT=audit/verified-results-v6.json npm run evaluate",
     "validate:artifact": "bash scripts/validate-artifact.sh",
     "lint": "bash scripts/sites-env.sh -- eslint . --ignore-pattern dist --ignore-pattern .next",
-    "db:generate": "bash scripts/sites-env.sh -- drizzle-kit generate"
+    "db:generate": "bash scripts/sites-env.sh -- drizzle-kit generate",
+    "evaluate:revised": "node --experimental-strip-types scripts/verify-revised.ts"
   },
   "dependencies": {
     "drizzle-orm": "0.45.2",
