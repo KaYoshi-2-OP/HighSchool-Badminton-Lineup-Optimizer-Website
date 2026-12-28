@@ -1,4 +1,7 @@
-"use client";import type { EventCode } from "../lib/domain";
+"use client";
+import type { EventCode } from "../lib/domain";
+import type { PredictionContext } from "../lib/revised-rating";
+import type { Objective, RevisedPlayer, RevisedAssignment } from "../lib/revised-optimizer";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import ClaudeImportAssistant from "./claude-import-assistant";
@@ -16,6 +19,8 @@ type Player = {
   firstSeason: number;
   lastSeason: number;
   active: boolean;
+  rankPercentile: number | null;
+  rankEstimated: boolean;
 };
 type Position = { position: EventCode; currentElo: number; totalWeight: number; matchesUsed: number };;
 type SeasonFormat = {
@@ -43,25 +48,19 @@ type DashboardData = {
   seasonFormat: SeasonFormat;
   seasonFormats: SeasonFormat[];
   yearWeights: Array<{ year: number; weight: number }>;
+  predictionContext: PredictionContext;
+  modelVersion: string;
+  dataQuality: { missingRankEvents: number; invalidEvents: number; estimatedRankEvents: number; estimatedCurrentRanks: number };
   matchCount: number;
   returningPlayers: number;
   historicalFit: {
     actualWinsPerMeet: number;
     projectedWinsPerMeet: number;
     meetCount: number;
-    eloOffset: number;
   } | null;
   demo: boolean;
 };
-type LineupRow = {
-  event: EventCode;
-  playerCodes: string[];
-  playerNames: string[];
-  playerElo: number;
-  opponentElo: number;
-  winProbability: number;
-};
-type Optimization = { lineup: LineupRow[]; expectedWins: number; searches: number };
+type Optimization = { lineup: RevisedAssignment[]; expectedWins: number; independentExpectedWins: number; meetProbability: number; searches: number; objective: Objective; restartSpread: number };
 type RatingChange = { oldElo: number; change: number; newElo: number };
 type MeetReceipt = {
   exact: boolean;
@@ -188,25 +187,12 @@ function downloadTemplate(filename: string, content: string) {
   URL.revokeObjectURL(url);
 }
 
-function meetWinProbability(probabilities: number[], winsNeeded: number) {
-  let distribution = new Array(probabilities.length + 1).fill(0);
-  distribution[0] = 1;
-  probabilities.forEach((probability, index) => {
-    const next = new Array(probabilities.length + 1).fill(0);
-    for (let wins = 0; wins <= index; wins += 1) {
-      next[wins] += distribution[wins] * (1 - probability);
-      next[wins + 1] += distribution[wins] * probability;
-    }
-    distribution = next;
-  });
-  return distribution.slice(winsNeeded).reduce((sum, probability) => sum + probability, 0);
-}
-
 export default function DashboardClient({ currentUser }: { currentUser: { username: string } }) {
   const [tab, setTab] = useState<Tab>("dashboard");
   const [data, setData] = useState<DashboardData | null>(null);
   const [opponentId, setOpponentId] = useState("");
   const [optimization, setOptimization] = useState<Optimization | null>(null);
+  const [objective, setObjective] = useState<Objective>("expectedWins");
   const [loading, setLoading] = useState(true);
   const [optimizing, setOptimizing] = useState(false);
   const [importing, setImporting] = useState<"roster" | "matches" | null>(null);
@@ -337,16 +323,15 @@ export default function DashboardClient({ currentUser }: { currentUser: { userna
     setOptimizing(true); setNotice(null);
     try {
       if (!data) throw new Error("The school data is still loading.");
-      const { optimizeLineup } = await import("../lib/optimizer");
-      const result = optimizeLineup(
-        data.players,
-        data.positions,
-        data.seasonFormat,
+      const { optimizeRevisedLineup } = await import("../lib/revised-optimizer");
+      const ranked = data.players.filter((player): player is Player & RevisedPlayer => player.rankPercentile !== null);
+      const result = optimizeRevisedLineup(
+        ranked, data.positions, data.seasonFormat, data.predictionContext, objective,
       );
       setOptimization(result);
       setNotice({
         tone: "success",
-        text: `A ${data.seasonFormat.totalEvents}-event lineup satisfying the implemented slot, gender, uniqueness, and singles-rank constraints was found. Pair order-of-skill still requires coach review.`,
+        text: `A ${data.seasonFormat.totalEvents}-event lineup was found with unique athletes, ordered singles and pairs sorted by the preseason rank proxy. Coaches must verify availability and official pair order.`,
       });
     } catch (error) {
       setNotice({ tone: "error", text: error instanceof Error ? error.message : "Optimization failed." });
@@ -433,10 +418,7 @@ export default function DashboardClient({ currentUser }: { currentUser: { userna
     setResultRows(emptyResultRows(format.eventOrder));
   };
 
-  const probabilities = optimization?.lineup.map((row) => row.winProbability) ?? [];
-  const meetProbability = probabilities.length && data
-    ? meetWinProbability(probabilities, data.seasonFormat.winsNeeded)
-    : null;
+  const meetProbability = optimization?.meetProbability ?? null;
   const resultSeason = Number(matchDate.slice(0, 4));
   const resultFormat = data ? formatForSeason(data, resultSeason) : defaultFormat(resultSeason);
   const formatTotal = formatDraft.boysSingles + formatDraft.girlsSingles
@@ -466,7 +448,7 @@ export default function DashboardClient({ currentUser }: { currentUser: { userna
           <button className={tab === "results" ? "active" : ""} onClick={() => setTab("results")}><Icon name="results" /><span>Enter Results</span></button>
           <button className={tab === "data" ? "active" : ""} onClick={() => setTab("data")}><Icon name="data" /><span>Data & Matches</span></button>
         </nav>
-        <div className="model-note"><span>MODEL</span><strong>Season-aware Elo</strong><small>Players continue across seasons</small></div>
+        <div className="model-note"><span>MODEL</span><strong>Revised Elo · experimental</strong><small>Regressive season transitions</small></div>
       </aside>
 
       <main className="main-content">
@@ -492,21 +474,24 @@ export default function DashboardClient({ currentUser }: { currentUser: { userna
               <div className="locked-school"><span>HOME SCHOOL · LOCKED</span><strong>{data.selectedHome.name}</strong></div>
               <span className="versus">VS</span>
               <label><span>OPPONENT</span><select value={opponentId} onChange={(event) => void changeOpponent(event.target.value)}>{data.schools.filter((school) => school.id !== data.selectedHome.id).map((school) => <option key={school.id} value={school.id}>{school.name}</option>)}</select></label>
+              <label><span>OBJECTIVE</span><select value={objective} onChange={(event) => {setObjective(event.target.value as Objective);setOptimization(null);}}><option value="expectedWins">Expected event wins</option><option value="meetProbability">Meet-win probability</option></select></label>
               <button className="primary-button" disabled={optimizing || !opponentId} onClick={() => void optimize()}>{optimizing ? "Optimizing…" : "Optimize Lineup"}</button>
             </section>
 
+            {(data.dataQuality.missingRankEvents > 0 || data.dataQuality.invalidEvents > 0 || data.dataQuality.estimatedCurrentRanks > 0 || data.dataQuality.estimatedRankEvents > 0) && <p className="entry-guidance" role="status">Data quality: {data.dataQuality.missingRankEvents} events skipped for missing season ranks; {data.dataQuality.invalidEvents} invalid or out-of-format historical events excluded; {data.dataQuality.estimatedRankEvents} modeled historical events and {data.dataQuality.estimatedCurrentRanks} current active ranks use legacy ladder-size estimates. Reimport original roster CSVs to recover exact ladder sizes where available.</p>}
             <section className="metric-grid">
               <article><p>Expected Wins</p><strong>{optimization ? optimization.expectedWins.toFixed(2) : "—"}<small>/{data.seasonFormat.totalEvents}</small></strong><span>{optimization ? "Model-estimated lineup projection" : `Using the ${data.rosterSeason} league format`}</span></article>
-              <article><p>Meet Win Probability</p><strong>{meetProbability === null ? "—" : `${Math.round(meetProbability * 100)}%`}</strong><span>{meetProbability === null ? `Calculated from ${data.seasonFormat.totalEvents} events` : `Probability of at least ${data.seasonFormat.winsNeeded} wins`}</span></article>
-              <article><p>Historical Fit</p><strong>{data.historicalFit ? `${data.historicalFit.actualWinsPerMeet.toFixed(1)} ≈ ${data.historicalFit.projectedWinsPerMeet.toFixed(1)}` : "—"}</strong><span>{data.historicalFit ? `Actual vs model across ${data.historicalFit.meetCount} meet${data.historicalFit.meetCount === 1 ? "" : "s"}` : "No recorded meets for this opponent"}</span></article>
+              <article><p>Meet Win Probability</p><strong>{meetProbability === null ? "—" : `${Math.round(meetProbability * 100)}%`}</strong><span>{meetProbability === null ? `Calculated from ${data.seasonFormat.totalEvents} events` : `At least ${data.seasonFormat.winsNeeded} wins · assumes independent events`}</span></article>
+              <article><p>Historical Forecasts</p><strong>{data.historicalFit ? `${data.historicalFit.actualWinsPerMeet.toFixed(1)} ≈ ${data.historicalFit.projectedWinsPerMeet.toFixed(1)}` : "—"}</strong><span>{data.historicalFit ? `Actual vs date-frozen model, normalized to current format across ${data.historicalFit.meetCount} meet${data.historicalFit.meetCount === 1 ? "" : "s"}` : "No recorded meets for this opponent"}</span></article>
             </section>
 
             <section className="panel lineup-panel">
-              <div className="panel-heading"><div><p className="eyebrow">PROJECTED RESULT</p><h2>Optimized lineup</h2></div>{optimization && <span className="status-pill"><Icon name="check"/>Implemented constraints verified</span>}</div>
+              <div className="panel-heading"><div><p className="eyebrow">PROJECTED RESULT</p><h2>Optimized lineup</h2></div>{optimization && <span className="status-pill"><Icon name="check"/>Rank-proxy constraints checked</span>}</div>
+              {optimization && <p className="entry-guidance">Independent logistic scorer: {optimization.independentExpectedWins.toFixed(2)} expected wins{data.predictionContext.independentCoefficients ? "" : " (rolling-rate fallback)"}. Both scorers use historical data, not observed results from this lineup. Coach verification of player availability and actual pair order is required.</p>}
               {optimization ? (
-                <div className="table-wrap"><table><thead><tr><th>Event</th><th>Player / Pair</th><th>Player Elo</th><th>Opponent Elo</th><th>Projected Win</th></tr></thead><tbody>{optimization.lineup.map((row) => <tr key={row.event}><td><span className={`event-chip ${row.event.slice(0, 2).toLowerCase()}`}>{row.event}</span></td><td><strong>{row.playerNames.join(" / ")}</strong><small>{row.playerCodes.join(" / ")}</small></td><td>{Math.round(row.playerElo)}</td><td>{Math.round(row.opponentElo)}</td><td><div className="probability"><span>{Math.round(row.winProbability * 100)}%</span><i><b style={{ width: `${Math.round(row.winProbability * 100)}%` }}/></i></div></td></tr>)}</tbody></table></div>
+                <div className="table-wrap"><table><thead><tr><th>Event</th><th>Player / Pair</th><th>Player Elo</th><th>Opponent Elo</th><th>Projected Win</th><th>Independent Score</th></tr></thead><tbody>{optimization.lineup.map((row) => <tr key={row.event}><td><span className={`event-chip ${row.event.slice(0, 2).toLowerCase()}`}>{row.event}</span></td><td><strong>{row.playerNames.join(" / ")}</strong><small>{row.playerCodes.join(" / ")}</small></td><td>{Math.round(row.playerElo)}</td><td>{Math.round(row.opponentElo)}</td><td><div className="probability"><span>{Math.round(row.winProbability * 100)}%</span><i><b style={{ width: `${Math.round(row.winProbability * 100)}%` }}/></i></div></td><td>{Math.round(row.independentProbability * 100)}%</td></tr>)}</tbody></table></div>
               ) : (
-                <div className="empty-lineup"><div className="empty-icon"><Icon name="shuttle"/></div><h3>Ready to calculate a lineup</h3><p>Select an opponent and run the optimizer. The search compares lineups that satisfy the implemented constraints. It does not certify doubles or mixed-doubles order-of-skill; a coach must review pair ordering.</p><button className="secondary-button" onClick={() => void optimize()}>Run first projection</button></div>
+                <div className="empty-lineup"><div className="empty-icon"><Icon name="shuttle"/></div><h3>Ready to calculate a lineup</h3><p>Select an opponent and run the optimizer. The search uses the highest-ranked available roster, orders singles by rank and sorts same-gender and mixed pairs by the combined rank-percentile proxy. A coach must confirm actual ordering and availability. Projections are hypothetical, not validated gains.</p><button className="secondary-button" onClick={() => void optimize()}>Run first projection</button></div>
               )}
             </section>
           </>
@@ -514,10 +499,10 @@ export default function DashboardClient({ currentUser }: { currentUser: { userna
 
         {data && tab === "players" && (
           <>
-            <section className="summary-strip"><div><span>Active roster</span><strong>{activePlayers.length}</strong></div><div><span>Returning players</span><strong>{data.returningPlayers}</strong></div><div><span>Rating rule</span><strong>Continuous</strong></div><button className="primary-button compact" onClick={() => rosterInput.current?.click()}><Icon name="upload"/>Import roster</button></section>
+            <section className="summary-strip"><div><span>Active roster</span><strong>{activePlayers.length}</strong></div><div><span>Returning players</span><strong>{data.returningPlayers}</strong></div><div><span>Rating rule</span><strong>Season-regressed</strong></div><button className="primary-button compact" onClick={() => rosterInput.current?.click()}><Icon name="upload"/>Import roster</button></section>
             <section className="panel">
               <div className="panel-heading"><div><p className="eyebrow">{data.selectedHome.name.toUpperCase()}</p><h2>Current player Elo</h2></div><button className="text-button" onClick={() => downloadTemplate("roster_template.csv", rosterTemplate)}>Download CSV template</button></div>
-              <div className="table-wrap"><table><thead><tr><th>Rank</th><th>Player</th><th>Gender</th><th>Current Elo</th><th>First season</th><th>Continuity</th></tr></thead><tbody>{activePlayers.map((player) => <tr key={player.id}><td>{player.rank}</td><td><strong>{player.displayName}</strong><small>{player.playerCode}</small></td><td>{player.gender}</td><td><strong>{Math.round(player.currentElo)}</strong></td><td>{player.firstSeason}</td><td>{player.firstSeason < player.lastSeason ? <span className="continuity returning">Returning · carried forward</span> : <span className="continuity">New this season</span>}</td></tr>)}</tbody></table></div>
+              <div className="table-wrap"><table><thead><tr><th>Rank</th><th>Player</th><th>Gender</th><th>Current Elo</th><th>First season</th><th>Continuity</th></tr></thead><tbody>{activePlayers.map((player) => <tr key={player.id}><td>{player.rank}</td><td><strong>{player.displayName}</strong><small>{player.playerCode}</small></td><td>{player.gender}</td><td><strong>{player.rankPercentile === null ? "Rank unavailable" : Math.round(player.currentElo)}</strong>{player.rankEstimated && <small>Legacy rank estimate</small>}</td><td>{player.firstSeason}</td><td>{player.firstSeason < player.lastSeason ? <span className="continuity returning">Returning · regressed to preseason</span> : <span className="continuity">New this season</span>}</td></tr>)}</tbody></table></div>
             </section>
           </>
         )}
@@ -561,7 +546,7 @@ export default function DashboardClient({ currentUser }: { currentUser: { userna
                 })}
               </div>
               <div className="entry-actions">
-                <div><strong>Nothing is saved during preview.</strong><span>The confirmed update performs a full chronological replay.</span></div>
+                <div><strong>Nothing is saved during preview.</strong><span>Preview and confirmation use the same date-frozen replay. Recent and backdated results show their effect on current ratings.</span></div>
                 <button className="primary-button" disabled={resultAction !== null} onClick={() => void submitMeet("preview")}>{resultAction === "preview" ? "Calculating…" : "Preview Elo Changes"}</button>
               </div>
             </section>
@@ -611,17 +596,17 @@ export default function DashboardClient({ currentUser }: { currentUser: { userna
               <div className="upload-mark"><Icon name="upload"/></div><p className="eyebrow">SEASON ROSTER DATA</p><h2>Import season rosters</h2><p>Returning players are recognized by their stable player ID, even when their anonymous rank label changes. At each new season, they keep the higher of carried Elo and their new rank-based initialized Elo. Set active to 0 for historical or ineligible players.</p><button className="primary-button" disabled={importing !== null} onClick={() => rosterInput.current?.click()}>{importing === "roster" ? "Importing…" : "Choose roster CSV"}</button><button className="text-button" onClick={() => downloadTemplate("roster_template.csv", rosterTemplate)}>Download roster template</button>
             </section>
             <section className="panel import-panel">
-              <div className="upload-mark"><Icon name="data"/></div><p className="eyebrow">HISTORICAL MATCH DATA</p><h2>Import historical matches</h2><p>Upload every event score from the available years. Each row is checked against that season’s saved format. Duplicate events are ignored, ratings are replayed chronologically, and opponent positional Elo is rebuilt automatically.</p><button className="primary-button" disabled={importing !== null} onClick={() => matchInput.current?.click()}>{importing === "matches" ? "Recalculating…" : "Choose match CSV"}</button><button className="text-button" onClick={() => downloadTemplate("match_history_template.csv", matchTemplate(data))}>Download current-format template</button>
+              <div className="upload-mark"><Icon name="data"/></div><p className="eyebrow">HISTORICAL MATCH DATA</p><h2>Import historical matches</h2><p>Upload every event score from the available years. Historical records are retained and duplicate events are ignored. Active-format, eligible events are replayed chronologically. Events without known season rankings or valid participant assignments are excluded from the rating model and counted.</p><button className="primary-button" disabled={importing !== null} onClick={() => matchInput.current?.click()}>{importing === "matches" ? "Recalculating…" : "Choose match CSV"}</button><button className="text-button" onClick={() => downloadTemplate("match_history_template.csv", matchTemplate(data))}>Download current-format template</button>
             </section>
             <section className="panel weighting-panel">
-              <div className="panel-heading"><div><p className="eyebrow">ROLLING RECENCY WEIGHTING</p><h2>Ten-season window</h2></div><span className="formula">w = 1, 2, …, 10</span></div>
-              <p>Only the latest ten recorded seasons affect opponent positional Elo. They are ordered from oldest to newest and assigned weights 1 through 10. When a new season is added, the oldest season leaves the window and every remaining weight is reassigned automatically.</p>
-              <div className="weight-timeline">{data.yearWeights.length ? data.yearWeights.map((item) => <div key={item.year}><span>{item.year}</span><strong>{item.weight}</strong><small>weight</small></div>) : Array.from({ length: 10 }, (_, index) => index + 1).map((weight) => <div className="placeholder-weight" key={weight}><span>Year {weight}</span><strong>{weight}</strong><small>weight</small></div>)}</div>
-              <div className="rule-grid"><article><strong>Opponent positions</strong><p>Every new result is blended into the position’s cumulative weighted rating.</p></article><article><strong>Returning players</strong><p>Season-start Elo is the higher of carried Elo and the new rank initializer.</p></article><article><strong>New players</strong><p>First-time players receive the preseason rank-curve initialization.</p></article></div>
+              <div className="panel-heading"><div><p className="eyebrow">CHRONOLOGICAL RATING HISTORY</p><h2>Eligible events by season</h2></div><span className="formula">R₀ = 1400 + 400q</span></div>
+              <p>All eligible dated results are replayed. Forecasts for each date are frozen before the results of that date update the rating state.</p>
+              <div className="weight-timeline">{data.yearWeights.length ? data.yearWeights.map((item) => <div key={item.year}><span>{item.year}</span><strong>{item.weight}</strong><small>events</small></div>) : <p>No eligible historical events yet.</p>}</div>
+              <div className="rule-grid"><article><strong>Opponent positions</strong><p>Position ratings shrink toward school strength with four virtual observations.</p></article><article><strong>Returning players</strong><p>Season-start Elo averages carried Elo and the new preseason rank initializer.</p></article><article><strong>New players</strong><p>Rank percentile maps linearly to 1400–1800 Elo.</p></article></div>
             </section>
             <section className="panel rating-panel">
-              <div className="panel-heading"><div><p className="eyebrow">STABILITY + HISTORICAL CALIBRATION</p><h2>Grounded rating updates</h2></div><span className="formula">ΔE = 2 × |PD| × (A − P)</span></div>
-              <p>Home-player Elo uses K = 2, adjusted by absolute point differential and prediction error. Doubles partners split the event adjustment equally. Each opponent receives one school-level historical calibration offset. The optimizer scores lineups satisfying its implemented constraints directly from those calibrated positional Elo values, with no second lineup-level anchor. Pair order-of-skill is not modeled.</p>
+              <div className="panel-heading"><div><p className="eyebrow">STABILITY + HISTORICAL CALIBRATION</p><h2>Grounded rating updates</h2></div><span className="formula">ΔE = 32 × (A − P₀)</span></div>
+              <p>The revised Elo uses K = 32 and a win/loss update; doubles use average partner ratings and split the change equally. Opponent position and school ratings update in the opposite direction, and a rolling win-rate prior and regularized discipline calibration temper predictions. An independent logistic scorer evaluates—not selects—the proposed lineup. Pair order uses a rank-percentile proxy, not verified pair skill. This model is exploratory and has not been prospectively validated.</p>
             </section>
           </div>
         )}
